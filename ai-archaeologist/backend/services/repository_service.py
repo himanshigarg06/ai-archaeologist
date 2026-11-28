@@ -7,6 +7,7 @@ from backend.models.repository import Repository
 from backend.services.github_service import GitHubService
 from backend.utils.validators import validate_github_url
 from backend.services.commit_service import CommitService
+from backend.services.contributor_service import ContributorService
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,18 @@ class RepositoryService:
                 logger.warning(
                     "Repository metadata saved, but commit collection failed: %s",
                     commit_result.get("error"),
+                )
+
+            # Collect contributors — a failure here should NOT block
+            # the overall analysis from succeeding.
+            contributor_result = ContributorService(
+                github_service=self.github
+            ).collect_contributors(repository)
+
+            if not contributor_result.get("success"):
+                logger.warning(
+                    "Repository metadata saved, but contributor collection failed: %s",
+                    contributor_result.get("error"),
                 )
 
             return {

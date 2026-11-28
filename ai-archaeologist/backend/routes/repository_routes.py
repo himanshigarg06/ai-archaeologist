@@ -6,6 +6,7 @@ from backend.services.commit_service import CommitService
 from backend.services.repository_service import RepositoryService
 from backend.models.repository import Repository
 from backend.models.commit import Commit
+from backend.models.contributor import Contributor
 
 logger = logging.getLogger(__name__)
 repository_bp = Blueprint("repository", __name__)
@@ -95,10 +96,30 @@ def enrich_commits(owner, repo):
 
 @repository_bp.route("/<owner>/<repo>/contributors", methods=["GET"])
 def get_contributors(owner, repo):
+    """Retrieve stored contributors for a repository."""
+    repository = Repository.query.filter_by(
+        owner=owner,
+        name=repo,
+    ).first()
+
+    if repository is None:
+        return jsonify({
+            "success": False,
+            "error": "Repository not found. Analyze it first.",
+        }), 404
+
+    contributors = (
+        Contributor.query
+        .filter_by(repository_id=repository.id)
+        .order_by(Contributor.contributions.desc())
+        .all()
+    )
+
     return jsonify({
-        "success": False,
-        "message": "Contributor storage is not implemented yet.",
-    }), 501
+        "success": True,
+        "count": len(contributors),
+        "data": [contributor.to_dict() for contributor in contributors],
+    }), 200
 
 
 @repository_bp.route("/<owner>/<repo>/files", methods=["GET"])

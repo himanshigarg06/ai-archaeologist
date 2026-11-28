@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from backend.config import Config
 from backend.models import db
 from backend.routes.repository_routes import repository_bp
+from backend.utils.db_migrations import run_migrations
 
 # ------------------------------------------------------------------
 # Logging setup
@@ -108,6 +109,13 @@ def create_app():
     with app.app_context():
         db.create_all()
         logger.info("Database tables created (or already exist).")
+
+        # Run lightweight schema migrations for existing tables.
+        # db.create_all() only creates NEW tables — it does not add new
+        # columns to tables that already exist.  run_migrations() checks
+        # for missing columns and adds them via ALTER TABLE.
+        run_migrations(db)
+        logger.info("Database schema migration check complete.")
 
     # ----------------------------------------------------------------
     # Register blueprints (routes)

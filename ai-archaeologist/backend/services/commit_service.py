@@ -206,12 +206,12 @@ class CommitService:
             files = detail.get("files") or []
 
             if not all(key in stats for key in ("additions", "deletions", "total")):
-            failed += 1
-            logger.warning(
-                "Commit statistics unavailable for %s",
-                commit.sha[:8],
-            )
-            continue
+                failed += 1
+                logger.warning(
+                    "Commit statistics unavailable for %s",
+                    commit.sha[:8],
+                )
+                continue
 
             commit.additions = stats["additions"]
             commit.deletions = stats["deletions"]
