@@ -29,21 +29,23 @@ Student note — why upsert instead of insert-only?
     (repository_id, username) prevents true duplicates.
 
 Student note — anonymous contributors:
-    Some commits are made by people who didn't link their email to a
-    GitHub account.  The API returns these with type="Anonymous" and
-    no "login" field — only "name" and "email" from the Git config.
+    With anon=true, GitHub includes people who have no GitHub account.
+    Those objects have no "login".  They usually include "name" and
+    "email" from Git config, and they have no numeric "id".
 
-    Problem: Two anonymous contributors could share the same name
-    (e.g. two people both using "John" in their Git config).  Using
-    just the name as the username would merge them into one record.
+    The contributors table requires a non-empty username, and
+    (repository_id, username) is unique.  An empty string would either
+    collide with every other unidentified entry or violate that
+    constraint, so it is never used.
 
-    Solution: We build a composite identifier for anonymous contributors:
-        "anon:<email>"  if an email is available (emails are unique)
-        "anon:<name>"   if only a name is available (best effort)
-    This keeps them distinguishable while avoiding collisions with
-    normal GitHub usernames (which cannot start with "anon:").
-
-    If neither name nor email is available, we skip that entry.
+    Identity, in order:
+        1. GitHub login, when it is a non-blank string
+        2. Email, which separates two people who share a display name
+        3. Name, when no email was returned (for example "John Doe")
+        4. Numeric GitHub id, when one is present
+    If none of those exist, the entry is skipped.  The same identity
+    seen again — in one response or on a later analysis — updates the
+    existing row instead of inserting a duplicate.
 """
 
 import logging
@@ -72,34 +74,68 @@ class ContributorService:
     # -------------------------------------------------------------------
 
     @staticmethod
+    def _clean_text(value) -> str:
+        """Return a stripped string, or an empty string for non-text values."""
+        if not isinstance(value, str):
+            return ""
+        return value.strip()
+
+    @staticmethod
+    def _optional_int(value):
+        """Return an int, or None when the API omitted or mangled the value."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _contributions(value) -> int:
+        """Contribution totals are required; missing values become zero."""
+        parsed = ContributorService._optional_int(value)
+        if parsed is None or parsed < 0:
+            return 0
+        return parsed
+
+    @staticmethod
     def _resolve_username(item: dict) -> str | None:
         """
-        Determine a unique, stable username for a contributor item.
+        Determine a stable username without ever returning an empty string.
 
-        Regular contributors (type="User" or "Bot") have a "login" field.
-        Anonymous contributors (type="Anonymous") only have "name" and
-        "email" fields from their Git config.
-
-        Returns:
-            A non-empty string to use as the username, or None if the
-            contributor cannot be identified.
+        Anonymous GitHub entries omit "login".  Email is preferred over
+        display name so two people named "Pat" stay on separate rows.
+        A name-only entry keeps that name (for example "John Doe").
         """
-        # Regular contributors — use their GitHub login
-        login = item.get("login")
+        login = ContributorService._clean_text(item.get("login"))
         if login:
-            return login
+            return login[:255]
 
-        # Anonymous contributors — build a composite identifier
-        email = item.get("email", "")
-        name = item.get("name", "")
-
+        email = ContributorService._clean_text(item.get("email"))
         if email:
-            return f"anon:{email}"
-        if name:
-            return f"anon:{name}"
+            return email[:255]
 
-        # No identifying information at all
+        name = ContributorService._clean_text(item.get("name"))
+        if name:
+            return name[:255]
+
+        github_id = ContributorService._optional_int(item.get("id"))
+        if github_id is not None and github_id > 0:
+            return f"anonymous-{github_id}"
+
         return None
+
+    @staticmethod
+    def _contributor_type(item: dict, used_login: bool) -> str | None:
+        """Keep GitHub's type when present; otherwise infer a safe label."""
+        raw_type = ContributorService._clean_text(item.get("type"))
+        if raw_type:
+            return raw_type[:50]
+        if used_login:
+            return "User"
+        return "Anonymous"
 
     def collect_contributors(self, repository):
         """
@@ -131,28 +167,37 @@ class ContributorService:
         # -----------------------------------------------------------------
         # Step 1: Fetch contributors from GitHub API
         # -----------------------------------------------------------------
-        result = self.github.get_contributors(
-            repository.owner,
-            repository.name,
-        )
-
-        if not result.get("success"):
+        try:
+            result = self.github.get_contributors(
+                repository.owner,
+                repository.name,
+            )
+        except Exception:
+            logger.exception(
+                "GitHub contributor request failed for %s/%s",
+                repository.owner,
+                repository.name,
+            )
             return {
                 "success": False,
-                "error": result.get("error", "Could not fetch contributors."),
+                "error": "Could not fetch contributors.",
+            }
+
+        if not isinstance(result, dict) or not result.get("success"):
+            error = result.get("error") if isinstance(result, dict) else None
+            return {
+                "success": False,
+                "error": error or "Could not fetch contributors.",
             }
 
         # -----------------------------------------------------------------
         # Step 2: Unpack the response
         # -----------------------------------------------------------------
-        # GitHubService.get_contributors() uses make_success():
+        # GitHubService.get_contributors() returns:
         #   make_success({"data": items, "warning": error})
-        # which produces:
-        #   {"success": True, "data": [...], "warning": "..." or None}
-        #
-        # The "data" key holds the raw list of contributor dicts directly.
-        # However, we also handle the case where "data" is wrapped in
-        # another dict (defensive programming for future changes).
+        # and make_success merges that dict, so the real shape is:
+        #   {"success": True, "data": [contributor, ...], "warning": ...}
+        # "data" is the already-paginated list, not another wrapper.
         payload = result.get("data", [])
         warning = result.get("warning")
 
@@ -162,7 +207,10 @@ class ContributorService:
         elif isinstance(payload, list):
             contributors = payload
         else:
-            contributors = []
+            return {
+                "success": False,
+                "error": "GitHub returned an invalid contributor list.",
+            }
 
         if not isinstance(contributors, list):
             return {
@@ -176,6 +224,9 @@ class ContributorService:
         saved = 0
         updated = 0
         skipped = 0
+        # Rows touched in this call, including ones not flushed yet.
+        # This keeps a repeated anonymous entry from inserting twice.
+        pending = {}
 
         try:
             for item in contributors:
@@ -191,21 +242,25 @@ class ContributorService:
                 if not username:
                     logger.warning(
                         "Skipping contributor with no identifiable "
-                        "login, name, or email: %s",
+                        "login, name, email, or id: %s",
                         item,
                     )
                     skipped += 1
                     continue
 
-                contributor_type = item.get("type", "User")
+                used_login = bool(self._clean_text(item.get("login")))
+                contributor_type = self._contributor_type(item, used_login)
 
                 # -------------------------------------------------------
                 # Check for existing record (upsert logic)
                 # -------------------------------------------------------
-                existing = Contributor.query.filter_by(
-                    repository_id=repository.id,
-                    username=username,
-                ).first()
+                key = (repository.id, username)
+                existing = pending.get(key)
+                if existing is None:
+                    existing = Contributor.query.filter_by(
+                        repository_id=repository.id,
+                        username=username,
+                    ).first()
 
                 if existing is None:
                     contributor = Contributor(
@@ -218,15 +273,17 @@ class ContributorService:
                     contributor = existing
                     updated += 1
 
+                pending[key] = contributor
+
                 # -------------------------------------------------------
                 # Populate / update fields
                 # -------------------------------------------------------
-                # For regular users these come from the API response.
-                # For anonymous contributors these will be None.
-                contributor.github_id = item.get("id")
-                contributor.avatar_url = item.get("avatar_url")
-                contributor.profile_url = item.get("html_url")
-                contributor.contributions = item.get("contributions", 0)
+                # Optional profile fields are null for anonymous entries.
+                # Counts stay on this repository row only.
+                contributor.github_id = self._optional_int(item.get("id"))
+                contributor.avatar_url = self._clean_text(item.get("avatar_url")) or None
+                contributor.profile_url = self._clean_text(item.get("html_url")) or None
+                contributor.contributions = self._contributions(item.get("contributions"))
                 contributor.contributor_type = contributor_type
 
             # Commit all changes in a single transaction

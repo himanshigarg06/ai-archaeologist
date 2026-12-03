@@ -251,3 +251,76 @@ class CommitService:
             },
         }
 
+    @staticmethod
+    def collect_contributors(repo_id, repo_name, owner):
+        """
+        Collect contributors for a repository and save them to the database.
+        """
+        github_service = GitHubService()
+        contributors = github_service.get_contributors(owner, repo_name)
+
+        for contributor_data in contributors:
+            username = contributor_data.get("login")
+            if not username:
+                # Handle anonymous contributors
+                unique_id = contributor_data.get("id")
+                if not unique_id:
+                    logger.warning("Skipping contributor with no username or ID")
+                    continue
+                username = f"anonymous-{unique_id}"
+
+            # Check if contributor already exists
+            contributor = Contributor.query.filter_by(username=username).first()
+            if not contributor:
+                contributor = Contributor(
+                    username=username,
+                    email=contributor_data.get("email"),
+                    name=contributor_data.get("name"),
+                    avatar_url=contributor_data.get("avatar_url"),
+                )
+                db.session.add(contributor)
+
+            # Associate contributor with repository
+            repo = Repository.query.get(repo_id)
+            if repo and contributor not in repo.contributors:
+                repo.contributors.append(contributor)
+
+            # Update contribution stats
+            contribution_count = contributor_data.get("contributions", 0)
+            repo_contribution = next(
+                (rc for rc in repo.contributions if rc.contributor_id == contributor.id),
+                None,
+            )
+            if repo_contribution:
+                repo_contribution.contribution_count = contribution_count
+            else:
+                repo.contributions.append(
+                    Repository.Contribution(
+                        contributor_id=contributor.id,
+                        contribution_count=contribution_count,
+                    )
+                )
+
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            logger.exception("Failed to save contributors")
+
+    @staticmethod
+    def migrate_schema():
+        """
+        Perform a safe schema migration to add new columns to the Contributor model.
+        """
+        with db.engine.connect() as connection:
+            if not connection.dialect.has_table(connection, "contributor"):
+                logger.error("Contributor table does not exist")
+                return
+
+            # Check and add missing columns
+            for column in ["email", "name", "avatar_url", "bio"]:
+                if not connection.dialect.has_column(connection, "contributor", column):
+                    connection.execute(
+                        f"ALTER TABLE contributor ADD COLUMN {column} TEXT"
+                    )
+

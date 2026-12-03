@@ -50,6 +50,12 @@ MIGRATIONS = {
         ("profile_url",      "VARCHAR(512)", None),
         ("contributor_type", "VARCHAR(50)",  None),
     ],
+    "issues": [
+        ("github_id",        "INTEGER",      None),
+        ("body",             "TEXT",         None),
+        ("labels_json",      "TEXT",         None),
+        ("url",              "VARCHAR(512)", None),
+    ],
 }
 
 

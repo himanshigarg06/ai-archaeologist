@@ -7,6 +7,7 @@ from backend.services.repository_service import RepositoryService
 from backend.models.repository import Repository
 from backend.models.commit import Commit
 from backend.models.contributor import Contributor
+from backend.models.issue import Issue
 
 logger = logging.getLogger(__name__)
 repository_bp = Blueprint("repository", __name__)
@@ -132,10 +133,30 @@ def get_files(owner, repo):
 
 @repository_bp.route("/<owner>/<repo>/issues", methods=["GET"])
 def get_issues(owner, repo):
+    """Retrieve stored issues for a repository."""
+    repository = Repository.query.filter_by(
+        owner=owner,
+        name=repo,
+    ).first()
+
+    if repository is None:
+        return jsonify({
+            "success": False,
+            "error": "Repository not found. Analyze it first.",
+        }), 404
+
+    issues = (
+        Issue.query
+        .filter_by(repository_id=repository.id)
+        .order_by(Issue.issue_number.desc())
+        .all()
+    )
+
     return jsonify({
-        "success": False,
-        "message": "Issue storage is not implemented yet.",
-    }), 501
+        "success": True,
+        "count": len(issues),
+        "data": [issue.to_dict() for issue in issues],
+    }), 200
 
 
 @repository_bp.route("/<owner>/<repo>/pull-requests", methods=["GET"])
